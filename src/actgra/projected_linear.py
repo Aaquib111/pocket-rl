@@ -41,18 +41,12 @@ class ProjectedLinearFn(autograd.Function):
         weight, projected_input = ctx.saved_tensors
         flattened_grad_output = grad_output.reshape(-1, grad_output.shape[-1])
         d_bias: Float[Tensor, "d_out"] | None = (
-            flattened_grad_output.sum(0)
-            if bias_needs_grad
-            else None
+            flattened_grad_output.sum(0) if bias_needs_grad else None
         )
         d_input: Float[Tensor, "... d_in"] | None = (
             grad_output @ weight if input_needs_grad else None
         )
-        d_A = (
-            flattened_grad_output.T @ projected_input
-            if A_needs_grad
-            else None
-        )
+        d_A = flattened_grad_output.T @ projected_input if A_needs_grad else None
         d_weight = None
         d_projection = None
 
@@ -74,12 +68,18 @@ class ProjectedLinear(nn.Module):
         self.bias = linear.bias
 
         if projection.shape[0] != linear.in_features:
-            raise ValueError(f"Incorrect projection weight! Expected dim 0 to have size {linear.in_features}, got {projection.shape[0]}")
+            raise ValueError(
+                f"Incorrect projection weight! Expected dim 0 to have size {linear.in_features}, got {projection.shape[0]}"
+            )
         if projection.shape[1] > linear.out_features:
-            raise ValueError(f"Incorrect projection weight! Expected dim 1 to have size <= {linear.out_features}, got {projection.shape[1]}")
+            raise ValueError(
+                f"Incorrect projection weight! Expected dim 1 to have size <= {linear.out_features}, got {projection.shape[1]}"
+            )
 
         self.register_buffer("projection", projection)
-        self.A = nn.Parameter(linear.weight[:, : projection.shape[-1]].detach(), requires_grad=True)
+        self.A = nn.Parameter(
+            linear.weight[:, : projection.shape[-1]].detach(), requires_grad=True
+        )
         self.projected_linear_function = ProjectedLinearFn.apply
 
     def forward(self, x: Float[Tensor, "... d_in"]):
@@ -88,6 +88,7 @@ class ProjectedLinear(nn.Module):
         return self.projected_linear_function(
             x, self.weight, self.bias, self.projection, self.A
         )
+
 
 def convert_linear_to_projected(model: nn.Module, projection_rank: int):
     linear_names = [
@@ -105,8 +106,7 @@ def convert_linear_to_projected(model: nn.Module, projection_rank: int):
         linear = getattr(parent, attr_name)
 
         new_layer = ProjectedLinear(
-            linear=linear,
-            projection=torch.empty(linear.in_features, projection_rank)
+            linear=linear, projection=torch.empty(linear.in_features, projection_rank)
         ).to(device=linear.weight.device, dtype=linear.weight.dtype)
 
         setattr(parent, attr_name, new_layer)
