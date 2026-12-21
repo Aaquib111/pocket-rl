@@ -1,16 +1,26 @@
-from typing import Generator
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch import nn, optim
 
+from .act_sketch import ActivationSketch
 from .projected_linear import ProjectedLinear
+from .rounding_remainder import RoundingRemainder
+
+
+@dataclass
+class ActivationHookManager:
+    handle: torch.utils.hooks.RemovableHandle
+    module: ProjectedLinear
+    sketch: ActivationSketch
 
 
 class ActGRA(optim.Optimizer):
-    """Use RowAdam for projected weights and AdamW for ordinary parameters."""
+    """AdamW with Activation Gradients."""
 
     def __init__(
         self,
@@ -21,9 +31,12 @@ class ActGRA(optim.Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0,
         refresh_interval: int = 8,
+        *,
+        rounding_generator: torch.Generator | None = None,
     ) -> None:
         self.model = model
         self.refresh_interval = refresh_interval
+        self.rounding_generator = rounding_generator
         self.num_steps_since_calibration = self.refresh_interval
         self.projected_layers = {
             module.A: module
@@ -38,6 +51,29 @@ class ActGRA(optim.Optimizer):
             "weight_decay": weight_decay,
         }
         super().__init__(model.parameters(), defaults)
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        # PyTorch casts tensor state to the parameter dtype. Keep the full-size
+        # INT8 buffers out of that cast, and restore row variances from the source.
+        saved_state = state_dict["state"]
+        without_counts = {
+            key: {k: v for k, v in entry.items() if k != "remainder"}
+            for key, entry in saved_state.items()
+        }
+        super().load_state_dict({**state_dict, "state": without_counts})
+        for group, saved in zip(
+            self.param_groups, state_dict["param_groups"], strict=True
+        ):
+            for param, key in zip(group["params"], saved["params"], strict=True):
+                if param not in self.projected_layers or not self.state.get(param):
+                    continue
+                variance = saved_state[key]["exp_avg_sq"]
+                self.state[param]["exp_avg_sq"] = variance.to(
+                    device=param.device, dtype=param.grad_dtype, copy=True
+                )
+                counts = saved_state[key].get("remainder")
+                if counts is not None and param.dtype == torch.bfloat16:
+                    self.state[param]["remainder"] = counts.to(param.device, copy=True)
 
     @torch.no_grad()
     def step(
@@ -62,7 +98,9 @@ class ActGRA(optim.Optimizer):
                 state = self.state[param]
                 if not state:
                     state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(grad)
+                    state["exp_avg"] = torch.zeros_like(
+                        grad if layer is None else param
+                    )
                     state["exp_avg_sq"] = (
                         torch.zeros_like(grad)
                         if layer is None
@@ -71,12 +109,14 @@ class ActGRA(optim.Optimizer):
 
                 state["step"] += 1
                 step = state["step"]
-                mean = state["exp_avg"]
+                # Use the unrounded momentum for this step, but store it compactly.
+                mean = state["exp_avg"].to(grad.dtype)
                 second = state["exp_avg_sq"]
                 mean.lerp_(grad, 1 - beta1)
                 if layer is None:
                     second.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
                 else:
+                    state["exp_avg"].copy_(mean)
                     row_mean_square = grad.square().mean(dim=1, keepdim=True)
                     second.lerp_(row_mean_square, 1 - beta2)
 
@@ -87,9 +127,22 @@ class ActGRA(optim.Optimizer):
                 else:
                     projection = layer.projection
                     scale = math.sqrt(layer.in_features / projection.shape[1])
-                    layer.weight.addmm_(
-                        mean / denom, projection.T, beta=decay, alpha=-step_size * scale
+                    update = (
+                        (mean / denom).mul_(-step_size * scale).to(projection.dtype)
                     )
+                    if layer.weight.dtype == torch.bfloat16:
+                        remainder = RoundingRemainder(
+                            layer.weight, counts=state.get("remainder")
+                        )
+                        remainder.add_low_rank_(
+                            update,
+                            projection,
+                            decay=decay,
+                            generator=self.rounding_generator,
+                        )
+                        state["remainder"] = remainder.counts
+                    else:
+                        layer.weight.addmm_(update, projection.T, beta=decay)
                 updated = True
 
         if updated:
@@ -99,3 +152,43 @@ class ActGRA(optim.Optimizer):
     @property
     def needs_calibration(self) -> bool:
         return self.num_steps_since_calibration >= self.refresh_interval
+
+    @contextmanager
+    def calibrate(self, *, generator: torch.Generator | None = None) -> Generator[None]:
+        """Fit each projected layer's basis from unpadded, no-grad forward passes."""
+
+        def _hook(_module, args, *, sketch: ActivationSketch) -> None:
+            sketch.add(args[0])
+
+        managers: list[ActivationHookManager] = []
+        try:
+            for module in self.projected_layers.values():
+                sketch = ActivationSketch(
+                    *module.projection.shape,
+                    device=module.projection.device,
+                    generator=generator,
+                )
+                handle = module.register_forward_pre_hook(partial(_hook, sketch=sketch))
+                managers.append(ActivationHookManager(handle, module, sketch))
+
+            with torch.no_grad():
+                yield
+        finally:
+            for manager in managers:
+                manager.handle.remove()
+
+        # Release sketches as we fit, but don't change any layer until all fits succeed.
+        fitted = {}
+        while managers:
+            manager = managers.pop()
+            fitted[manager.module] = manager.sketch.compute_basis()
+
+        for module, new_projection in fitted.items():
+            momentum = self.state.get(module.A, {}).get("exp_avg")
+            if momentum is not None:
+                with torch.autocast(module.projection.device.type, enabled=False):
+                    transport = module.projection.float().T @ new_projection
+                    momentum.copy_(momentum.float() @ transport)
+            module.projection.copy_(new_projection)
+
+        self.num_steps_since_calibration = 0

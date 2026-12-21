@@ -1,9 +1,11 @@
-import torch
-from torch import nn, autograd
-from torch import Tensor
-import torch.nn.functional as F
 from typing import Any
+
+import torch
+import torch.nn.functional as F
 from jaxtyping import Float
+from torch import Tensor, autograd, nn
+
+_Bias = Float[Tensor, "d_out"]
 
 
 class ProjectedLinearFn(autograd.Function):
@@ -12,7 +14,7 @@ class ProjectedLinearFn(autograd.Function):
         ctx,
         input: Float[Tensor, "... d_in"],
         weight: Float[Tensor, "d_out d_in"],
-        bias: Float[Tensor, "d_out"] | None,
+        bias: _Bias | None,
         projection: Float[Tensor, "d_in d_rank"],
         A: Float[Tensor, "d_out d_rank"],
     ) -> Float[Tensor, "... d_out"]:
@@ -40,9 +42,7 @@ class ProjectedLinearFn(autograd.Function):
 
         weight, projected_input = ctx.saved_tensors
         flattened_grad_output = grad_output.reshape(-1, grad_output.shape[-1])
-        d_bias: Float[Tensor, "d_out"] | None = (
-            flattened_grad_output.sum(0) if bias_needs_grad else None
-        )
+        d_bias: _Bias | None = flattened_grad_output.sum(0) if bias_needs_grad else None
         d_input: Float[Tensor, "... d_in"] | None = (
             grad_output @ weight if input_needs_grad else None
         )
@@ -80,6 +80,9 @@ class ProjectedLinear(nn.Module):
         self.A = nn.Parameter(
             linear.weight[:, : projection.shape[-1]].detach(), requires_grad=True
         )
+        if self.A.dtype in (torch.float16, torch.bfloat16):
+            # Autograd casts each projected gradient before adding it to A.grad.
+            self.A.grad_dtype = torch.float32
         self.projected_linear_function = ProjectedLinearFn.apply
 
     def forward(self, x: Float[Tensor, "... d_in"]):
@@ -91,6 +94,7 @@ class ProjectedLinear(nn.Module):
 
 
 def convert_linear_to_projected(model: nn.Module, projection_rank: int):
+    """Wrap after device and dtype conversion so A keeps sharing weight storage."""
     linear_names = [
         name for name, m in model.named_modules() if isinstance(m, nn.Linear)
     ]
@@ -106,8 +110,9 @@ def convert_linear_to_projected(model: nn.Module, projection_rank: int):
         linear = getattr(parent, attr_name)
 
         new_layer = ProjectedLinear(
-            linear=linear, projection=torch.empty(linear.in_features, projection_rank)
-        ).to(device=linear.weight.device, dtype=linear.weight.dtype)
+            linear=linear,
+            projection=linear.weight.new_empty((linear.in_features, projection_rank)),
+        )
 
         setattr(parent, attr_name, new_layer)
 

@@ -3,11 +3,28 @@ from functools import partial
 import pytest
 import torch
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
-from actgra.projected_linear import ProjectedLinearFn
+from actgra.projected_linear import ProjectedLinearFn, convert_linear_to_projected
 
 type Inputs = tuple[Tensor, Tensor, Tensor | None, Tensor, Tensor]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "large"), [(torch.bfloat16, 256), (torch.float16, 2048)]
+)
+def test_proxy_accumulates_in_fp32_without_copying_weights(dtype, large) -> None:
+    model = nn.Sequential(nn.Linear(4, 2, bias=False, dtype=dtype))
+    layer = convert_linear_to_projected(model, projection_rank=2)[0]
+    layer.projection.copy_(torch.eye(4, 2))
+
+    # The middle contribution would round away in the weight dtype.
+    for value in (large, 1, -large):
+        layer(torch.full((1, 4), value, dtype=dtype)).sum().backward()
+
+    assert layer.A.data_ptr() == layer.weight.data_ptr()
+    assert layer.A.dtype == dtype
+    torch.testing.assert_close(layer.A.grad, torch.ones(2, 2, dtype=torch.float32))
 
 
 @pytest.mark.parametrize("input_shape", [(6, 5), (2, 3, 5), (2, 3, 4, 5)])
