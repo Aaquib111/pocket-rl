@@ -16,7 +16,9 @@ image = (
 )
 
 
-def load_policy(rank: int, lr: float, seed: int, device: str = "cuda"):
+def load_policy(
+    rank: int, lr: float, seed: int, device: str = "cuda", *, remainder_bits: int = 8
+):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from actgra.optimizer import ActGRA
@@ -40,6 +42,7 @@ def load_policy(rank: int, lr: float, seed: int, device: str = "cuda"):
         model,
         rank=rank,
         lr=lr,
+        remainder_bits=remainder_bits,
         rounding_generator=torch.Generator(device=device).manual_seed(seed + 1),
     )
     return model, tokenizer, optimizer

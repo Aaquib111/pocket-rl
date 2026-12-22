@@ -17,11 +17,14 @@ def train(
     rank: int = 16,
     lr: float = 3e-5,
     seed: int = 42,
+    remainder_bits: int = 8,
 ) -> None:
     if steps < 1 or batch_size < 1:
         raise ValueError("steps and batch_size must be positive")
 
-    model, tokenizer, optimizer = common.load_policy(rank, lr, seed)
+    model, tokenizer, optimizer = common.load_policy(
+        rank, lr, seed, remainder_bits=remainder_bits
+    )
     prompts, answers = common.addition_batch(
         tokenizer, random.Random(seed), batch_size, model.device
     )

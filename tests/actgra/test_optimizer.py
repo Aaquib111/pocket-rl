@@ -74,7 +74,10 @@ def test_bf16_projected_step_and_resume_preserve_moment_precision() -> None:
     torch.testing.assert_close(resumed.state[layer.A], state, rtol=0, atol=0)
 
 
-def test_small_bf16_updates_accumulate_across_resume_and_survive_refit() -> None:
+@pytest.mark.parametrize("bits", [4, 8])
+def test_small_bf16_updates_accumulate_across_resume_and_survive_refit(
+    bits: int,
+) -> None:
     layer = ProjectedLinear(
         nn.Linear(4, 2, bias=False, dtype=torch.bfloat16),
         torch.eye(4, 1, dtype=torch.bfloat16),
@@ -82,7 +85,13 @@ def test_small_bf16_updates_accumulate_across_resume_and_survive_refit() -> None
     layer.weight.fill_(1.5)
     generator = torch.Generator().manual_seed(5)
     # The projected scale is 2, so each update moves 1/16 of a BF16 spacing.
-    optimizer = ActGRA(layer, lr=2**-12, betas=(0, 0), rounding_generator=generator)
+    optimizer = ActGRA(
+        layer,
+        lr=2**-12,
+        betas=(0, 0),
+        remainder_bits=bits,
+        rounding_generator=generator,
+    )
     layer.A.grad = torch.ones(2, 1)
     for _ in range(6):
         optimizer.step()
@@ -90,8 +99,8 @@ def test_small_bf16_updates_accumulate_across_resume_and_survive_refit() -> None
         layer.weight, torch.full_like(layer.weight, 1.5), rtol=0, atol=0
     )
     counts = optimizer.state[layer.A]["remainder"].clone()
-    assert counts.dtype == torch.int8
-    assert counts.shape == layer.weight.shape
+    assert counts.dtype == (torch.uint8 if bits == 4 else torch.int8)
+    assert counts.nbytes == layer.weight.numel() * bits // 8
 
     resumed = ActGRA(layer, rounding_generator=generator)
     resumed.load_state_dict(optimizer.state_dict())

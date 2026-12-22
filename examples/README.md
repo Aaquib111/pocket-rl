@@ -21,7 +21,8 @@ weights. The GRPO job does not depend on the SFT job.
 The image uses the repository's `uv.lock` and mounts `src/actgra`. We load the
 model in BF16, freeze the embeddings, LM head and norms, then wrap only the
 decoder's linear layers. ActGRA uses rank 16 by default, with an INT8 rounding
-remainder and a basis refresh every eight optimizer updates.
+remainder and a basis refresh every eight optimizer updates. Pass
+`--remainder-bits 4` to either job to use packed INT4 remainders.
 
 ## SFT
 

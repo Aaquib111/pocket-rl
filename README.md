@@ -4,6 +4,20 @@ A single-device PyTorch implementation of [PocketRL's ActGRA](https://arxiv.org/
 It uses layer inputs to find a low-rank basis, computes gradients in that basis,
 and updates the original weights in place. You control the training loop and loss.
 
+## SFT memory
+
+Measured on one NVIDIA L4 with SmolLM2-135M-Instruct (batch size 8, 58 tokens
+per example, ActGRA rank 16). All methods trained the same decoder matrices.
+Values are in MiB. The post-step total counts live tensor storage after the
+last update, before clearing gradients. Optimizer storage includes the rounding
+remainder. Peak CUDA is peak PyTorch allocation during training, not reserved memory.
+
+| Method | Model + buffers | Gradients | Optimizer | Post-step total | Peak CUDA |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AdamW (FP32 with BF16 autocast) | 513.13 | 405.00 | 810.00 | 1,728.14 | 2,211.17 |
+| AdamW (BF16) | 256.57 | 202.50 | 405.00 | 864.07 | 1,112.90 |
+| ActGRA (BF16, INT4 remainder) | 261.14 | 9.49 | 55.96 | **326.59** | **526.06** |
+
 ## Install
 
 From your own uv project:
@@ -64,8 +78,10 @@ convert_linear_to_projected(model.model.layers, projection_rank=16)
 optimizer = ActGRA(model, rank=16, lr=1e-5)
 ```
 
-ActGRA automatically stores one INT8 rounding remainder per projected BF16
-weight so small updates can accumulate. Standard DDP is not supported yet.
+ActGRA stores the rounding error for each projected BF16 weight so small
+updates can accumulate. Pass `remainder_bits=4` to `ActGRA` to store two
+remainders per byte instead of one (the INT8 default). The weights stay BF16.
+Standard DDP is not supported yet.
 
 ## Run on Modal
 

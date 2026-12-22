@@ -41,11 +41,14 @@ def train(
     rank: int = 16,
     lr: float = 1e-5,
     seed: int = 42,
+    remainder_bits: int = 8,
 ) -> None:
     if min(steps, batch_size, epochs) < 1 or group_size < 2:
         raise ValueError("Use positive steps, batch_size, epochs and group_size >= 2")
 
-    model, tokenizer, optimizer = common.load_policy(rank, lr, seed)
+    model, tokenizer, optimizer = common.load_policy(
+        rank, lr, seed, remainder_bits=remainder_bits
+    )
     # Disable dropout for both sampling and scoring. eval() still allows backward.
     model.eval()
     rng = random.Random(seed)

@@ -32,8 +32,11 @@ class ActGRA(optim.Optimizer):
         weight_decay: float = 0,
         refresh_interval: int = 8,
         *,
+        remainder_bits: int = 8,
         rounding_generator: torch.Generator | None = None,
     ) -> None:
+        if remainder_bits not in (4, 8):
+            raise ValueError("remainder_bits must be 4 or 8")
         self.model = model
         self.refresh_interval = refresh_interval
         self.rounding_generator = rounding_generator
@@ -49,6 +52,7 @@ class ActGRA(optim.Optimizer):
             "betas": betas,
             "eps": eps,
             "weight_decay": weight_decay,
+            "remainder_bits": remainder_bits,
         }
         super().__init__(model.parameters(), defaults)
 
@@ -64,6 +68,8 @@ class ActGRA(optim.Optimizer):
         for group, saved in zip(
             self.param_groups, state_dict["param_groups"], strict=True
         ):
+            # Checkpoints from before packed remainders always used INT8.
+            group.setdefault("remainder_bits", 8)
             for param, key in zip(group["params"], saved["params"], strict=True):
                 if param not in self.projected_layers or not self.state.get(param):
                     continue
@@ -132,7 +138,9 @@ class ActGRA(optim.Optimizer):
                     )
                     if layer.weight.dtype == torch.bfloat16:
                         remainder = RoundingRemainder(
-                            layer.weight, counts=state.get("remainder")
+                            layer.weight,
+                            bits=group["remainder_bits"],
+                            counts=state.get("remainder"),
                         )
                         remainder.add_low_rank_(
                             update,
