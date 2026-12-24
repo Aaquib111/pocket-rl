@@ -17,22 +17,29 @@ image = (
 
 
 def load_policy(
-    rank: int, lr: float, seed: int, device: str = "cuda", *, remainder_bits: int = 8
+    rank: int,
+    lr: float,
+    seed: int,
+    device: str = "cuda",
+    *,
+    remainder_bits: int = 8,
+    model_id: str = MODEL_ID,
+    betas: tuple[float, float] = (0.9, 0.99),
 ):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from actgra.optimizer import ActGRA
     from actgra.projected_linear import convert_linear_to_projected
 
-    if not 1 <= rank <= 192:
+    if model_id == MODEL_ID and not 1 <= rank <= 192:
         raise ValueError("SmolLM2-135M supports projection ranks from 1 to 192")
     if lr <= 0:
         raise ValueError("lr must be positive")
 
     torch.manual_seed(seed)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, dtype=torch.bfloat16, attn_implementation="sdpa"
+        model_id, dtype=torch.bfloat16, attn_implementation="sdpa"
     ).to(device)
 
     # Freeze norms and tied embedding/head weights. Only the new proxies need grads.
@@ -42,6 +49,7 @@ def load_policy(
         model,
         rank=rank,
         lr=lr,
+        betas=betas,
         remainder_bits=remainder_bits,
         rounding_generator=torch.Generator(device=device).manual_seed(seed + 1),
     )
