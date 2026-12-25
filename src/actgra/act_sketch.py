@@ -3,6 +3,8 @@ import math
 import torch
 from torch import Tensor
 
+from .profiler import trace_if_enabled
+
 
 class ActivationSketch:
     """Accumulate Gaussian mixtures of a layer's inputs during one calibration."""
@@ -21,6 +23,7 @@ class ActivationSketch:
         self.num_tokens = 0
         self.generator = generator
 
+    @trace_if_enabled("actsketch_add")
     @torch.no_grad()
     def add(self, activations: Tensor) -> None:
         """Mix unpadded input tokens into the sketch without retaining them."""
@@ -46,6 +49,7 @@ class ActivationSketch:
             self.sketch.addmm_(omega, tokens.float())
             self.num_tokens += tokens.shape[0]
 
+    @trace_if_enabled("actsketch_compute_basis")
     @torch.no_grad()
     def compute_basis(self) -> Tensor:
         """Return an FP32 orthonormal basis of shape [in_features, rank]."""

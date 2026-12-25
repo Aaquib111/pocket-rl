@@ -5,11 +5,14 @@ import torch.nn.functional as F
 from jaxtyping import Float
 from torch import Tensor, autograd, nn
 
+from .profiler import trace_if_enabled
+
 _Bias = Float[Tensor, "d_out"]
 
 
 class ProjectedLinearFn(autograd.Function):
     @staticmethod
+    @trace_if_enabled("projected_linear_fwd")
     def forward(
         ctx,
         input: Float[Tensor, "... d_in"],
@@ -27,6 +30,7 @@ class ProjectedLinearFn(autograd.Function):
         return output
 
     @staticmethod
+    @trace_if_enabled("projected_linear_bwd")
     def backward(ctx: Any, grad_output: Tensor) -> Any:
         (
             input_needs_grad,

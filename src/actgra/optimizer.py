@@ -8,6 +8,7 @@ import torch
 from torch import nn, optim
 
 from .act_sketch import ActivationSketch
+from .profiler import trace_if_enabled, trace_if_enabled_ctx
 from .projected_linear import ProjectedLinear
 from .rounding_remainder import RoundingRemainder
 
@@ -34,12 +35,14 @@ class ActGRA(optim.Optimizer):
         *,
         remainder_bits: int = 8,
         rounding_generator: torch.Generator | None = None,
+        compile_remainder: bool = True,
     ) -> None:
         if remainder_bits not in (4, 8):
             raise ValueError("remainder_bits must be 4 or 8")
         self.model = model
         self.refresh_interval = refresh_interval
         self.rounding_generator = rounding_generator
+        self.compile_remainder = compile_remainder
         self.num_steps_since_calibration = self.refresh_interval
         self.projected_layers = {
             module.A: module
@@ -81,6 +84,7 @@ class ActGRA(optim.Optimizer):
                 if counts is not None and param.dtype == torch.bfloat16:
                     self.state[param]["remainder"] = counts.to(param.device, copy=True)
 
+    @trace_if_enabled("act_gra_step")
     @torch.no_grad()
     def step(
         self, closure: Callable[[], torch.Tensor | float] | None = None
@@ -131,26 +135,28 @@ class ActGRA(optim.Optimizer):
                 if layer is None:
                     param.mul_(decay).addcdiv_(mean, denom, value=-step_size)
                 else:
-                    projection = layer.projection
-                    scale = math.sqrt(layer.in_features / projection.shape[1])
-                    update = (
-                        (mean / denom).mul_(-step_size * scale).to(projection.dtype)
-                    )
-                    if layer.weight.dtype == torch.bfloat16:
-                        remainder = RoundingRemainder(
-                            layer.weight,
-                            bits=group["remainder_bits"],
-                            counts=state.get("remainder"),
+                    with trace_if_enabled_ctx("act_gra_step_proj_grad"):
+                        projection = layer.projection
+                        scale = math.sqrt(layer.in_features / projection.shape[1])
+                        update = (
+                            (mean / denom).mul_(-step_size * scale).to(projection.dtype)
                         )
-                        remainder.add_low_rank_(
-                            update,
-                            projection,
-                            decay=decay,
-                            generator=self.rounding_generator,
-                        )
-                        state["remainder"] = remainder.counts
-                    else:
-                        layer.weight.addmm_(update, projection.T, beta=decay)
+                        if layer.weight.dtype == torch.bfloat16:
+                            remainder = RoundingRemainder(
+                                layer.weight,
+                                bits=group["remainder_bits"],
+                                counts=state.get("remainder"),
+                                compiled=self.compile_remainder,
+                            )
+                            remainder.add_low_rank_(
+                                update,
+                                projection,
+                                decay=decay,
+                                generator=self.rounding_generator,
+                            )
+                            state["remainder"] = remainder.counts
+                        else:
+                            layer.weight.addmm_(update, projection.T, beta=decay)
                 updated = True
 
         if updated:
@@ -164,7 +170,10 @@ class ActGRA(optim.Optimizer):
     @contextmanager
     def calibrate(self, *, generator: torch.Generator | None = None) -> Generator[None]:
         """Fit each projected layer's basis from unpadded, no-grad forward passes."""
+        with trace_if_enabled_ctx("act_gra_calibrate"):
+            yield from self._calibrate(generator)
 
+    def _calibrate(self, generator: torch.Generator | None) -> Generator[None]:
         def _hook(_module, args, *, sketch: ActivationSketch) -> None:
             sketch.add(args[0])
 

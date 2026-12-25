@@ -75,6 +75,40 @@ def test_bf16_projected_step_and_resume_preserve_moment_precision() -> None:
 
 
 @pytest.mark.parametrize("bits", [4, 8])
+def test_compiled_remainder_matches_eager_across_blocks(bits: int) -> None:
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    def run(compiled: bool):
+        # An odd final block exercises the packed tail at a nonzero offset.
+        layer = ProjectedLinear(
+            nn.Linear(3, 1025, bias=False, device=device, dtype=torch.bfloat16),
+            torch.tensor([[1], [-1], [0]], device=device, dtype=torch.bfloat16),
+        )
+        layer.weight.fill_(1.5)
+        generator = torch.Generator(device=device).manual_seed(42)
+        optimizer = ActGRA(
+            layer,
+            lr=0.0015,
+            remainder_bits=bits,
+            rounding_generator=generator,
+            compile_remainder=compiled,
+        )
+        layer.A.grad = torch.ones(1025, 1, device=device)
+        for _ in range(3):
+            optimizer.step()
+        return (
+            layer.weight,
+            optimizer.state[layer.A]["remainder"],
+            generator.get_state(),
+        )
+
+    # Exercise graph capture without requiring a native compiler on CPU.
+    backend = "aot_eager" if device == "cpu" else None
+    with torch.compiler.set_stance(force_backend=backend):
+        torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
 def test_small_bf16_updates_accumulate_across_resume_and_survive_refit(
     bits: int,
 ) -> None:
